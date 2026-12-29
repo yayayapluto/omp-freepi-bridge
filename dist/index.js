@@ -79,11 +79,11 @@ function createLogger(options) {
 
 // src/index.ts
 var EXTENSION_NAME = "freepi";
-var EXTENSION_VERSION = "0.2.0";
+var EXTENSION_VERSION = "0.3.0";
 var HOST = "127.0.0.1";
 var DEFAULT_PORT = 8787;
 var REPO = "ihsan-ramadhan/freepi-bridge";
-var RELEASE_TAG = "v0.2.1";
+var MIN_BRIDGE_VERSION = "v0.2.7";
 var STATE_DIR = path2.join(os.homedir(), ".freepi-bridge");
 var STATE_FILE = path2.join(STATE_DIR, "state.json");
 var CONFIG_ENV = path2.join(STATE_DIR, "config.env");
@@ -258,11 +258,10 @@ function fetchBytes(url) {
     req.setTimeout(6e4, () => req.destroy(new Error("timeout")));
   });
 }
-async function ensureBinaryInstalled() {
-  const existing = resolveBinaryPath();
-  if (existing) return existing;
+async function installBinary(tag) {
   const asset = assetName();
-  const url = `https://github.com/${REPO}/releases/download/${RELEASE_TAG}/${asset}`;
+  const url = `https://github.com/${REPO}/releases/download/${tag}/${asset}`;
+  log("info", "binary_install_start", { tag, asset });
   let sha = null;
   try {
     const shaText = await fetchBytes(url + ".sha256").catch(() => "");
@@ -300,6 +299,54 @@ async function ensureBinaryInstalled() {
     return bin;
   }
 }
+function parseVersion(tag) {
+  return tag.replace(/^v/, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+}
+function cmpVersion(a, b) {
+  const pa = parseVersion(a);
+  const pb = parseVersion(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
+  }
+  return 0;
+}
+var latestTagCache = null;
+var LATEST_TAG_TTL_MS = 6 * 60 * 60 * 1e3;
+async function latestReleaseTag() {
+  if (latestTagCache && Date.now() - latestTagCache.at < LATEST_TAG_TTL_MS) return latestTagCache.tag;
+  let tag = MIN_BRIDGE_VERSION;
+  try {
+    const raw = await fetchBytes(`https://api.github.com/repos/${REPO}/releases/latest`);
+    const found = JSON.parse(raw.toString())?.tag_name;
+    if (typeof found === "string" && /^v\d+\.\d+\.\d+$/.test(found) && cmpVersion(found, MIN_BRIDGE_VERSION) >= 0) {
+      tag = found;
+    }
+  } catch {
+  }
+  latestTagCache = { tag, at: Date.now() };
+  return tag;
+}
+async function ensureBinaryInstalled() {
+  const existing = resolveBinaryPath();
+  if (existing) return existing;
+  return installBinary(await latestReleaseTag());
+}
+async function ensureBinaryCurrent(bin) {
+  if (!bin) return ensureBinaryInstalled().catch(() => null);
+  const current = await binaryVersion(bin);
+  const found = /(\d+\.\d+\.\d+)/.exec(current)?.[1];
+  if (found && cmpVersion(`v${found}`, MIN_BRIDGE_VERSION) >= 0) return bin;
+  const tag = await latestReleaseTag();
+  log("warn", "binary_outdated", { running: found ? `v${found}` : "unknown", min: MIN_BRIDGE_VERSION, target: tag });
+  try {
+    return await installBinary(tag);
+  } catch (err) {
+    log("error", "binary_upgrade_failure", { error: safeErrorMessage(err) });
+    return bin;
+  }
+}
 function readState() {
   try {
     const raw = fs2.readFileSync(STATE_FILE, "utf8");
@@ -321,10 +368,10 @@ async function discoverHealthyBridge() {
   add(DEFAULT_PORT);
   for (let i = 1; i <= 6; i++) add(DEFAULT_PORT + i);
   const checks = await Promise.all(
-    ports.map(async (port) => ({ port, ok: await healthz({ host: HOST, port }) }))
+    ports.map(async (port) => ({ port, ...await healthInfo({ host: HOST, port }) }))
   );
   const hit = checks.find((c) => c.ok);
-  return hit ? { host: HOST, port: hit.port } : null;
+  return hit ? { host: HOST, port: hit.port, engineVersion: hit.version } : null;
 }
 function pidAlive(pid) {
   if (!pid) return false;
@@ -335,17 +382,27 @@ function pidAlive(pid) {
     return false;
   }
 }
-function healthz(endpoint) {
+function healthInfo(endpoint) {
   const { promise, resolve } = Promise.withResolvers();
-  const req = http.get(
-    `http://${endpoint.host}:${endpoint.port}/health`,
-    { timeout: 1500 },
-    (res) => resolve(res.statusCode === 200)
-  );
-  req.on("error", () => resolve(false));
+  const done = (info) => resolve(info);
+  const req = http.get(`http://${endpoint.host}:${endpoint.port}/health`, { timeout: 1500 }, (res) => {
+    if (res.statusCode !== 200) {
+      res.resume();
+      done({ ok: false });
+      return;
+    }
+    const chunks = [];
+    res.on("data", (c) => chunks.push(c));
+    res.on("end", () => {
+      const version = JSON.parse(Buffer.concat(chunks).toString() || "{}")?.version;
+      done({ ok: true, version: typeof version === "string" ? version.replace(/^v/, "") : void 0 });
+    });
+    res.on("error", () => done({ ok: false }));
+  });
+  req.on("error", () => done({ ok: false }));
   req.on("timeout", () => {
     req.destroy();
-    resolve(false);
+    done({ ok: false });
   });
   return promise;
 }
@@ -405,7 +462,7 @@ function spawnDaemon(binary, port) {
     if (done) return;
     try {
       await new Promise((r) => setTimeout(r, 300));
-      if (await healthz({ host: HOST, port })) {
+      if ((await healthInfo({ host: HOST, port })).ok) {
         const st = readState();
         const pid = st?.port === port && pidAlive(st.pid) ? st.pid : void 0;
         finish(() => resolve({ port, pid }));
@@ -427,18 +484,29 @@ function spawnDaemon(binary, port) {
 }
 async function ensureDaemonRunning(binary) {
   const healthy = await discoverHealthyBridge();
-  if (healthy) return { ...healthy, startedByUs: false };
+  if (healthy) {
+    const { engineVersion, ...endpoint } = healthy;
+    if (!engineVersion || cmpVersion(engineVersion, MIN_BRIDGE_VERSION) >= 0) {
+      return { ...endpoint, startedByUs: false };
+    }
+    log("warn", "daemon_outdated", { running: engineVersion, min: MIN_BRIDGE_VERSION });
+    await stopDaemon();
+  }
   const port = await freeSpawnPort();
   const { port: boundPort, pid } = await spawnDaemon(binary, port);
   return { host: HOST, port: boundPort, pid, startedByUs: true };
 }
 async function stopDaemon() {
   const state = readState();
-  if (!state?.pid || !pidAlive(state.pid)) return;
-  try {
-    process.kill(state.pid);
-  } catch {
+  if (state?.pid && pidAlive(state.pid)) {
+    try {
+      process.kill(state.pid);
+    } catch {
+    }
+    return;
   }
+  const bin = resolveBinaryPath();
+  if (bin && await discoverHealthyBridge()) await runCli(bin, ["stop"]);
 }
 function modelsEndpoint(endpoint) {
   return `http://${endpoint.host}:${endpoint.port}/v1/models`;
@@ -820,7 +888,7 @@ async function index_default(pi) {
   };
   startProxy(currentEndpoint);
   const refresh = async () => {
-    const bin = binary || await ensureBinaryInstalled().catch(() => null);
+    const bin = await ensureBinaryCurrent(binary || resolveBinaryPath());
     if (!bin) throw new Error("freepi-bridge binary not available. Run `/freepi install` or install freepi-bridge manually.");
     const info = await bringUp(bin);
     currentEndpoint = info;
@@ -847,12 +915,12 @@ async function index_default(pi) {
       log("info", "command_invoked", { action: COMMAND_ACTIONS.includes(sub) ? sub : "unknown" });
       switch (sub) {
         case "status": {
-          const alive = await healthz(currentEndpoint);
+          const alive = (await healthInfo(currentEndpoint)).ok;
           const models = loadModelsCache().length;
           const tok = tokenSource();
           let binInfo = "unknown";
           try {
-            const bin = resolveBinaryPath() || await ensureBinaryInstalled().catch(() => null);
+            const bin = await ensureBinaryCurrent(resolveBinaryPath());
             if (!bin) binInfo = "missing";
             else {
               const ver = await binaryVersion(bin);
@@ -876,7 +944,7 @@ async function index_default(pi) {
           break;
         }
         case "doctor": {
-          const bin = resolveBinaryPath() || await ensureBinaryInstalled().catch(() => null);
+          const bin = await ensureBinaryCurrent(resolveBinaryPath());
           if (!bin) {
             ctx.ui.notify("freepi-bridge binary not installed. Run `/freepi install`.", "error");
             break;
@@ -895,7 +963,7 @@ async function index_default(pi) {
           break;
         }
         case "refresh-models": {
-          const bin = resolveBinaryPath() || await ensureBinaryInstalled().catch(() => null);
+          const bin = await ensureBinaryCurrent(resolveBinaryPath());
           if (!bin) {
             ctx.ui.notify("freepi-bridge binary not installed. Run `/freepi install`.", "error");
             break;
@@ -909,7 +977,7 @@ async function index_default(pi) {
           break;
         }
         case "start": {
-          const bin = resolveBinaryPath() || await ensureBinaryInstalled().catch(() => null);
+          const bin = await ensureBinaryCurrent(resolveBinaryPath());
           if (!bin) {
             ctx.ui.notify("freepi-bridge binary not installed. Run `/freepi install`.", "error");
             break;
@@ -933,7 +1001,7 @@ async function index_default(pi) {
         }
         case "restart": {
           await stopDaemon();
-          const bin = resolveBinaryPath() || await ensureBinaryInstalled().catch(() => null);
+          const bin = await ensureBinaryCurrent(resolveBinaryPath());
           if (!bin) {
             ctx.ui.notify("freepi-bridge binary not installed. Run `/freepi install`.", "error");
             log("error", "daemon_restart_failure", { reason: "binary_missing" });
@@ -952,7 +1020,7 @@ async function index_default(pi) {
           break;
         }
         case "ads": {
-          const bin = resolveBinaryPath() || await ensureBinaryInstalled().catch(() => null);
+          const bin = await ensureBinaryCurrent(resolveBinaryPath());
           if (!bin) {
             ctx.ui.notify("freepi-bridge binary not installed. Run `/freepi install`.", "error");
             break;
